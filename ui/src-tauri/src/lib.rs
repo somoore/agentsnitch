@@ -21,7 +21,6 @@ use std::os::unix::io::AsRawFd;
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tauri::{
     image::Image,
@@ -29,6 +28,7 @@ use tauri::{
     tray::{MouseButton, TrayIconBuilder, TrayIconEvent},
     AppHandle, Emitter, Manager, RunEvent, State,
 };
+use time::{format_description::well_known::Rfc3339, OffsetDateTime, UtcOffset};
 
 // Upper bound on retained UI events (ring buffer). Sized for the live
 // flow-trace use case: a ~100-subagent trace where each subagent emits dozens
@@ -701,7 +701,7 @@ fn compute_header(snap: &SessionSnapshot, active: bool, agents: &[AgentInfo]) ->
     compute_header_at(
         snap,
         active,
-        Utc::now(),
+        OffsetDateTime::now_utc(),
         has_detected_subagents(agents),
         distinct_agent_projects(agents),
     )
@@ -730,7 +730,7 @@ fn distinct_agent_projects(agents: &[AgentInfo]) -> usize {
 fn compute_header_at(
     snap: &SessionSnapshot,
     active: bool,
-    now: DateTime<Utc>,
+    now: OffsetDateTime,
     has_subagents: bool,
     project_count: usize,
 ) -> String {
@@ -772,20 +772,19 @@ fn is_concrete_subagent(agent: &AgentInfo) -> bool {
     agent.agent_type.as_deref() == Some("sub") && agent.pid.unwrap_or_default() > 0
 }
 
-fn session_age_label(started_ts: &str, now: DateTime<Utc>) -> String {
+fn session_age_label(started_ts: &str, now: OffsetDateTime) -> String {
     let started_ts = started_ts.trim();
     if started_ts.is_empty() {
         return "now".to_string();
     }
-    let Ok(started) = DateTime::parse_from_rfc3339(started_ts).map(|ts| ts.with_timezone(&Utc))
-    else {
+    let Ok(started) = parse_rfc3339(started_ts) else {
         return "active".to_string();
     };
-    let age = now.signed_duration_since(started);
-    if age.num_seconds() <= 0 {
+    let age = now - started;
+    if age.whole_seconds() <= 0 {
         return "now".to_string();
     }
-    let total_seconds = age.num_seconds();
+    let total_seconds = age.whole_seconds();
     if total_seconds < 60 {
         return format!("{}s", total_seconds);
     }
@@ -917,9 +916,9 @@ fn reconcile_session_liveness(state: &AppState, app: &AppHandle) -> bool {
 
 fn session_activity_anchor(runtime: &SessionRuntime, snap: &SessionSnapshot) -> Option<SystemTime> {
     runtime.last_agent_activity.or_else(|| {
-        DateTime::parse_from_rfc3339(snap.started_ts.trim())
+        parse_rfc3339(snap.started_ts.trim())
             .ok()
-            .map(|ts| SystemTime::from(ts.with_timezone(&Utc)))
+            .map(SystemTime::from)
     })
 }
 
@@ -2838,8 +2837,56 @@ fn clear_daemon_status_snapshot() {
 }
 
 fn system_time_debug(value: SystemTime) -> String {
-    let ts: DateTime<Utc> = value.into();
-    ts.to_rfc3339()
+    rfc3339_utc(OffsetDateTime::from(value))
+}
+
+/// Parses an RFC 3339 timestamp and normalizes it to UTC.
+fn parse_rfc3339(value: &str) -> Result<OffsetDateTime, time::error::Parse> {
+    OffsetDateTime::parse(value, &Rfc3339).map(|ts| ts.to_offset(UtcOffset::UTC))
+}
+
+/// Formats a timestamp as RFC 3339 in UTC with a `+00:00` offset, using 0, 3,
+/// 6 or 9 fractional digits (the shortest that is exact). This keeps the
+/// debug-snapshot timestamp format stable.
+fn rfc3339_utc(ts: OffsetDateTime) -> String {
+    let ts = ts.to_offset(UtcOffset::UTC);
+    let nanos = ts.nanosecond();
+    let frac = if nanos == 0 {
+        String::new()
+    } else if nanos.is_multiple_of(1_000_000) {
+        format!(".{:03}", nanos / 1_000_000)
+    } else if nanos.is_multiple_of(1_000) {
+        format!(".{:06}", nanos / 1_000)
+    } else {
+        format!(".{:09}", nanos)
+    };
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}{}+00:00",
+        ts.year(),
+        u8::from(ts.month()),
+        ts.day(),
+        ts.hour(),
+        ts.minute(),
+        ts.second(),
+        frac
+    )
+}
+
+/// Formats a timestamp as RFC 3339 in UTC with exactly six fractional digits
+/// and a `Z` suffix.
+#[cfg(test)]
+fn rfc3339_micros_z(ts: OffsetDateTime) -> String {
+    let ts = ts.to_offset(UtcOffset::UTC);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:06}Z",
+        ts.year(),
+        u8::from(ts.month()),
+        ts.day(),
+        ts.hour(),
+        ts.minute(),
+        ts.second(),
+        ts.microsecond()
+    )
 }
 
 fn file_debug(path: &str) -> serde_json::Value {
@@ -5336,7 +5383,7 @@ fn build_debug_snapshot(state: &AppState) -> serde_json::Value {
     quieted.sort();
 
     serde_json::json!({
-        "generated_at": Utc::now().to_rfc3339(),
+        "generated_at": rfc3339_utc(OffsetDateTime::now_utc()),
         "app": {
             "pid": std::process::id(),
             "active": active,
@@ -6737,8 +6784,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn rfc3339_helpers_keep_timestamp_formats() {
+        let ts = parse_rfc3339("2026-06-03T22:13:20Z").unwrap();
+        assert_eq!(rfc3339_utc(ts), "2026-06-03T22:13:20+00:00");
+        assert_eq!(rfc3339_micros_z(ts), "2026-06-03T22:13:20.000000Z");
+
+        let ms = parse_rfc3339("2026-06-03T22:13:20.120Z").unwrap();
+        assert_eq!(rfc3339_utc(ms), "2026-06-03T22:13:20.120+00:00");
+
+        let us = parse_rfc3339("2026-06-04T00:13:20.123456+02:00").unwrap();
+        assert_eq!(rfc3339_utc(us), "2026-06-03T22:13:20.123456+00:00");
+        assert_eq!(rfc3339_micros_z(us), "2026-06-03T22:13:20.123456Z");
+
+        let ns = parse_rfc3339("2026-06-03T22:13:20.123456789Z").unwrap();
+        assert_eq!(rfc3339_utc(ns), "2026-06-03T22:13:20.123456789+00:00");
+    }
+
     fn now_rfc3339_z() -> String {
-        Utc::now().format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string()
+        rfc3339_micros_z(OffsetDateTime::now_utc())
     }
 
     /// The old lsof-based resolver is gone; keep a guard that the kernel-based
@@ -8168,9 +8232,7 @@ mod tests {
             cwd: "/tmp/frontend".into(),
             started_ts: "2026-06-03T22:00:00Z".into(),
         };
-        let now = DateTime::parse_from_rfc3339("2026-06-03T22:13:20Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let now = parse_rfc3339("2026-06-03T22:13:20Z").unwrap();
 
         assert_eq!(
             compute_header_at(&snap, true, now, false, 0),
@@ -8186,9 +8248,7 @@ mod tests {
             cwd: "/tmp/frontend".into(),
             started_ts: "not-a-timestamp".into(),
         };
-        let now = DateTime::parse_from_rfc3339("2026-06-03T22:13:20Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let now = parse_rfc3339("2026-06-03T22:13:20Z").unwrap();
 
         assert_eq!(
             compute_header_at(&snap, true, now, false, 0),
@@ -8204,9 +8264,7 @@ mod tests {
             cwd: "/tmp/agentsnitch".into(),
             started_ts: "2026-06-03T22:00:00Z".into(),
         };
-        let now = DateTime::parse_from_rfc3339("2026-06-03T22:13:20Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let now = parse_rfc3339("2026-06-03T22:13:20Z").unwrap();
 
         assert_eq!(
             compute_header_at(&snap, true, now, false, 0),
@@ -8226,9 +8284,7 @@ mod tests {
             cwd: "/tmp/frontend".into(),
             started_ts: "2026-06-03T22:00:00Z".into(),
         };
-        let now = DateTime::parse_from_rfc3339("2026-06-03T22:13:20Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let now = parse_rfc3339("2026-06-03T22:13:20Z").unwrap();
 
         // With >1 project, the single-folder name is replaced by "N projects" so
         // the header does not misleadingly claim only one project is active.
@@ -8436,11 +8492,7 @@ mod tests {
             started_ts: "2026-06-03T22:00:00Z".into(),
         };
         let anchor = session_activity_anchor(&runtime, &snap).unwrap();
-        let expected = SystemTime::from(
-            DateTime::parse_from_rfc3339("2026-06-03T22:00:00Z")
-                .unwrap()
-                .with_timezone(&Utc),
-        );
+        let expected = SystemTime::from(parse_rfc3339("2026-06-03T22:00:00Z").unwrap());
 
         assert_eq!(anchor, expected);
     }
@@ -8529,8 +8581,8 @@ mod tests {
         let path = temp_status_path("cleared");
         std::env::set_var("AGENTSNITCH_STATUS", &path);
 
-        let before_clear = Utc::now() - chrono::Duration::seconds(1);
-        let before_clear_text = before_clear.format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string();
+        let before_clear = OffsetDateTime::now_utc() - time::Duration::seconds(1);
+        let before_clear_text = rfc3339_micros_z(before_clear);
         let mut ev = semantic("Read", vec![]);
         ev.ts = before_clear_text.clone();
         ev.agent = AgentInfo {
