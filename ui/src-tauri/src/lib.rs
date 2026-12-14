@@ -5205,9 +5205,11 @@ fn create_tray(app: &AppHandle) -> tauri::Result<()> {
     let menu = Menu::with_items(app, &[&show, &quiet, &export, &quit])?;
 
     let _tray = TrayIconBuilder::with_id("main")
+        // `icon` draws the image as-is (not as a macOS template), which preserves
+        // the custom owl icon design from window-icons; system template tinting
+        // was causing a white box.
         .icon(icon)
         .tooltip("AgentSnitch")
-        .icon_as_template(false) // false to preserve the custom owl icon design from window-icons (instead of system template tinting which was causing white box)
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event: MenuEvent| match event.id().as_ref() {
